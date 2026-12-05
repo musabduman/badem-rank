@@ -113,8 +113,7 @@ function renderListingsTableRows(listings) {
     }
 
     tbody.innerHTML = listings.slice(0, 50).map(l => {
-        const etiketler = (l.etiketler || []).slice(0, 5)
-            .map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('');
+        const tagsHtml = buildCollapsibleTagsHtml(l.etiketler);
         return `
             <tr>
                 <td>
@@ -126,7 +125,7 @@ function renderListingsTableRows(listings) {
                 <td><strong>$${l.fiyat ?? '-'}</strong></td>
                 <td>${l.favori_sayisi ?? '-'}</td>
                 <td class="highlight">${l.satis_tahmini ?? '-'}</td>
-                <td>${etiketler || '-'}</td>
+                <td>${tagsHtml || '-'}</td>
                 <td>${l.star_seller_mi ? '<span class="badge badge-star">⭐ Star</span>' : '-'}</td>
             </tr>
         `;
@@ -324,8 +323,7 @@ function renderMagazaListingleri(container, card, listinglar, onCountChange = nu
     }
 
     const html = listinglar.map(l => {
-        const etiketler = (l.etiketler || []).slice(0, 6)
-            .map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('');
+        const tagsHtml = buildCollapsibleTagsHtml(l.etiketler);
         const favDelta = l.gunluk_favori_degisim > 0 ? ` <span class="delta-up">+${l.gunluk_favori_degisim}</span>` : '';
 
         let satisRozetHtml = '';
@@ -358,7 +356,7 @@ function renderMagazaListingleri(container, card, listinglar, onCountChange = nu
                         ${l.takip_aktif ? 'checked' : ''}>
                     <div class="listing-info">
                         <a href="${escapeAttr(l.listing_url || '#')}" target="_blank" class="listing-title-sm">${escapeHtml(l.baslik || 'İsimsiz Ürün')}</a>
-                        <div class="listing-tags">${etiketler}</div>
+                        ${tagsHtml}
                         ${gecmisHtml}
                     </div>
                 </div>
@@ -550,3 +548,24 @@ function formatShortDate(isoDate) {
     const ayIdx = parseInt(parts[1], 10) - 1;
     return `${parseInt(parts[2], 10)} ${aylar[ayIdx] || parts[1]}`;
 }
+
+function buildCollapsibleTagsHtml(tags) {
+    if (!Array.isArray(tags) || !tags.length) return '';
+    const tagPills = tags.map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('');
+    return `
+        <div class="tags-collapsible">
+            <button type="button" class="tags-toggle-btn" data-count="${tags.length}" aria-expanded="false">Taglar (${tags.length}) ▾</button>
+            <div class="listing-tags hidden">${tagPills}</div>
+        </div>
+    `;
+}
+
+document.addEventListener('click', (e) => {
+    const btn = e.target.closest('.tags-toggle-btn');
+    if (!btn) return;
+    const panel = btn.nextElementSibling;
+    if (!panel) return;
+    const acik = !panel.classList.toggle('hidden');
+    btn.setAttribute('aria-expanded', acik ? 'true' : 'false');
+    btn.textContent = `Taglar (${btn.dataset.count}) ${acik ? '▴' : '▾'}`;
+});
