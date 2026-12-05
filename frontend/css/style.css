@@ -455,6 +455,24 @@ h3 { font-size: 1rem; color: var(--text-main); }
     color: var(--text-muted);
 }
 
+.conv-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    background: var(--surface);
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    margin-left: 0.25rem;
+}
+.conv-badge.conv-good {
+    background: hsl(210, 90%, 96%);
+    color: hsl(210, 75%, 42%);
+    border-color: hsl(210, 80%, 85%);
+}
+
 .listing-history {
     margin-top: 0.35rem;
     display: flex;

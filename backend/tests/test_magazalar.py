@@ -365,3 +365,44 @@ def test_magaza_listinglari_gunluk_gecmis_ile_doner():
         assert data[1]["ilk_gun_mu"] is True
     finally:
         app.dependency_overrides.clear()
+
+
+def test_donusum_orani_ve_goruntuleme_hesabi():
+    """Çok günlük görüntüleme artışı ve dönüşüm oranı (satış / görüntüleme artışı) doğru hesaplanmalı."""
+    sb = _mock_sb()
+
+    def table_side_effect(name):
+        t = MagicMock()
+        if name == "magaza_listingleri":
+            t.select.return_value.eq.return_value.order.return_value.execute.return_value.data = [
+                {"id": "l1", "magaza_id": "m1", "etsy_listing_id": 101, "baslik": "Donusen Urun", "fiyat": 20.0, "favori_sayisi": 50, "takip_aktif": True},
+                {"id": "l2", "magaza_id": "m1", "etsy_listing_id": 102, "baslik": "Sifir Goruntuleme", "fiyat": 15.0, "favori_sayisi": 10, "takip_aktif": True},
+            ]
+        elif name == "magaza_listing_anliklari":
+            # l1: 27 Kas views=100 -> 28 Kas views=150 (satis=1) -> 29 Kas views=300 (satis=3)
+            # Dönem artışı = 300 - 100 = 200 views, dönem satışı = 3 + 1 = 4 -> %2.0 dönüşüm
+            # l2: views hep 50 -> 0 artış => donusum_orani None (sıfıra bölme yok)
+            t.select.return_value.in_.return_value.order.return_value.limit.return_value.execute.return_value.data = [
+                {"listing_id": "l1", "tarih": "2026-11-29", "gunluk_satis": 3, "gunluk_favori_degisim": 2, "stok_miktari": 16, "goruntuleme": 300},
+                {"listing_id": "l1", "tarih": "2026-11-28", "gunluk_satis": 1, "gunluk_favori_degisim": 1, "stok_miktari": 19, "goruntuleme": 150},
+                {"listing_id": "l1", "tarih": "2026-11-27", "gunluk_satis": 5, "gunluk_favori_degisim": 0, "stok_miktari": 20, "goruntuleme": 100},
+                {"listing_id": "l2", "tarih": "2026-11-29", "gunluk_satis": 0, "gunluk_favori_degisim": 0, "stok_miktari": 10, "goruntuleme": 50},
+                {"listing_id": "l2", "tarih": "2026-11-28", "gunluk_satis": 0, "gunluk_favori_degisim": 0, "stok_miktari": 10, "goruntuleme": 50},
+            ]
+        return t
+
+    sb.table.side_effect = table_side_effect
+    app.dependency_overrides[supabase_al] = lambda: sb
+    try:
+        res = client.get("/api/magazalar/m1/listinglar")
+        assert res.status_code == 200
+        data = res.json()
+        assert data[0]["donem_goruntuleme"] == 200
+        assert data[0]["bugun_goruntuleme"] == 150
+        assert data[0]["donusum_orani"] == 2.0
+        assert data[0]["donem_gun_sayisi"] == 2
+
+        assert data[1]["donem_goruntuleme"] == 0
+        assert data[1]["donusum_orani"] is None
+    finally:
+        app.dependency_overrides.clear()

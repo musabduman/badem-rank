@@ -221,17 +221,20 @@ def _listinglere_gunluk_gecmis_ekle(
 
     gecmis_map: dict[str, list[dict]] = {}
     try:
-        rows = (
-            sb.table("magaza_listing_anliklari")
-            .select("listing_id, tarih, gunluk_satis, gunluk_favori_degisim, stok_miktari")
-            .in_("listing_id", listing_ids)
-            .order("tarih", desc=True)
-            .limit(len(listing_ids) * gun_sayisi)
-            .execute()
-        ).data or []
-        for row in rows:
-            lid = row["listing_id"]
-            gecmis_map.setdefault(lid, []).append(row)
+        # PostgREST'in varsayılan 1000 satır limitine takılmamak için 100'erli parçalar halinde çek
+        for i in range(0, len(listing_ids), 100):
+            parca_ids = listing_ids[i : i + 100]
+            rows = (
+                sb.table("magaza_listing_anliklari")
+                .select("listing_id, tarih, gunluk_satis, gunluk_favori_degisim, stok_miktari, goruntuleme")
+                .in_("listing_id", parca_ids)
+                .order("tarih", desc=True)
+                .limit(len(parca_ids) * gun_sayisi)
+                .execute()
+            ).data or []
+            for row in rows:
+                lid = row["listing_id"]
+                gecmis_map.setdefault(lid, []).append(row)
     except Exception as e:
         logger.warning(f"Ürün günlük geçmişi okunamadı: {e}")
 
@@ -243,10 +246,19 @@ def _listinglere_gunluk_gecmis_ekle(
             bugun_satis = hist[0].get("gunluk_satis", 0)
             gunluk_fav_degisim = hist[0].get("gunluk_favori_degisim", 0)
             toplam_takip_satis = sum(h.get("gunluk_satis") or 0 for h in hist)
+            bugun_goruntuleme = max(0, (hist[0].get("goruntuleme") or 0) - (hist[1].get("goruntuleme") or 0))
+            donem_goruntuleme = max(0, (hist[0].get("goruntuleme") or 0) - (hist[-1].get("goruntuleme") or 0))
+            donem_satis = sum((h.get("gunluk_satis") or 0) for h in hist[:-1])
+            donem_gun_sayisi = len(hist) - 1
+            donusum_orani = round((donem_satis / donem_goruntuleme) * 100, 1) if donem_goruntuleme > 0 else None
         else:
             bugun_satis = None
             gunluk_fav_degisim = 0
             toplam_takip_satis = 0
+            bugun_goruntuleme = None
+            donem_goruntuleme = None
+            donem_gun_sayisi = 0
+            donusum_orani = None
 
         zengin.append({
             **u,
@@ -254,6 +266,10 @@ def _listinglere_gunluk_gecmis_ekle(
             "bugun_satis": bugun_satis,
             "gunluk_favori_degisim": gunluk_fav_degisim,
             "toplam_takip_satis": toplam_takip_satis,
+            "bugun_goruntuleme": bugun_goruntuleme,
+            "donem_goruntuleme": donem_goruntuleme,
+            "donem_gun_sayisi": donem_gun_sayisi,
+            "donusum_orani": donusum_orani,
             "gunluk_gecmis": [
                 {
                     "tarih": h["tarih"],

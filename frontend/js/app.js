@@ -347,6 +347,13 @@ function renderMagazaListingleri(container, card, listinglar, onCountChange = nu
             gecmisHtml = `<div class="listing-history">${gunler}</div>`;
         }
 
+        let donusumHtml = '';
+        if (l.kayitli && !l.ilk_gun_mu && l.donusum_orani !== null && l.donusum_orani !== undefined) {
+            const dClass = l.donusum_orani > 0 ? 'conv-good' : '';
+            const tooltip = `Son ${l.donem_gun_sayisi || 1} günde +${l.donem_goruntuleme ?? 0} görüntülenme üzerinden tahmini dönüşüm (Bugün: +${l.bugun_goruntuleme ?? 0} görüntülenme)`;
+            donusumHtml = `<span class="conv-badge ${dClass}" title="${escapeAttr(tooltip)}">📈 %${l.donusum_orani}</span>`;
+        }
+
         return `
             <div class="listing-row">
                 <div class="checkbox-label">
@@ -362,7 +369,7 @@ function renderMagazaListingleri(container, card, listinglar, onCountChange = nu
                 </div>
                 <div class="listing-price">$${l.fiyat ?? '-'}</div>
                 <div class="listing-favs" title="Favori sayısı">${'❤️'} ${l.favori_sayisi ?? 0}${favDelta}</div>
-                <div class="listing-sales">${satisRozetHtml}</div>
+                <div class="listing-sales">${satisRozetHtml} ${donusumHtml}</div>
             </div>
         `;
     }).join('');
