@@ -171,6 +171,40 @@ h3 { font-size: 1rem; color: var(--text-main); }
 }
 .btn-danger:hover { background: hsl(0, 70%, 97%); border-color: var(--error); }
 
+.btn-secondary {
+    background: var(--surface);
+    color: var(--primary);
+    border: 1px solid var(--border-color);
+    padding: 0.65rem 1.5rem;
+    border-radius: var(--radius-md);
+    font-weight: 600;
+    font-size: 0.875rem;
+    cursor: pointer;
+    transition: all 0.15s;
+}
+.btn-secondary:hover:not(:disabled) {
+    background: var(--primary-light);
+    border-color: var(--primary);
+}
+.btn-secondary:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.load-more-wrap {
+    display: flex;
+    justify-content: center;
+    padding: 1rem 0;
+}
+
+.rank-badge {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    background: var(--bg-color);
+    border: 1px solid var(--border-color);
+    padding: 0.1rem 0.45rem;
+    border-radius: 6px;
+    flex-shrink: 0;
+}
+
 /* ─── Badges ─── */
 .badge {
     display: inline-flex;

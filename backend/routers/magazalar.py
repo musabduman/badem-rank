@@ -11,11 +11,13 @@ PATCH  /api/magaza-listingleri/{listing_id}   → tekil ürün takip_aktif toggl
 """
 import asyncio
 import logging
+import time
+import uuid
 from datetime import date
 from typing import Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from supabase import Client
 
@@ -26,6 +28,24 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/magazalar", tags=["magazalar"])
 listing_router = APIRouter(prefix="/api/magaza-listingleri", tags=["magazalar"])
+
+# Kısa ömürlü alan arama oturumları (TTL: 15 dakika)
+_arama_oturumlari: dict[str, dict] = {}
+_OTURUM_TTL_SN = 900
+
+
+def _eski_oturumlari_temizle() -> None:
+    simdi = time.monotonic()
+    silinecek = [
+        k for k, v in _arama_oturumlari.items()
+        if simdi - v.get("olusturuldu", simdi) > _OTURUM_TTL_SN
+    ]
+    for k in silinecek:
+        _arama_oturumlari.pop(k, None)
+    if len(_arama_oturumlari) > 50:
+        en_eski = sorted(_arama_oturumlari, key=lambda k: _arama_oturumlari[k].get("olusturuldu", 0))[: len(_arama_oturumlari) - 50]
+        for k in en_eski:
+            _arama_oturumlari.pop(k, None)
 
 
 # ─── Yardımcı: Etsy API ─────────────────────────────────────────────────────
@@ -460,6 +480,200 @@ def _takip_haritasi_al(sb: Client, shop_ids: list[int]) -> dict[int, str]:
         return {}
 
 
+def _magaza_karti_olustur(
+    shop_id: int,
+    bilgi: dict,
+    sonuc_sayisi: Optional[int],
+    takip_map: dict[int, str],
+) -> dict:
+    magaza_id = takip_map.get(shop_id)
+    sname = bilgi.get("shop_name", f"Shop #{shop_id}")
+    kart = {
+        "shop_id": shop_id,
+        "shop_name": sname,
+        "toplam_satis": bilgi.get("transaction_sold_count", 0),
+        "yorum_sayisi": bilgi.get("review_count", 0),
+        "yorum_puani": _yorum_puani_al(bilgi),
+        "url": bilgi.get("url") or f"https://www.etsy.com/shop/{sname}",
+        "takip_ediliyor": magaza_id is not None,
+        "magaza_id": magaza_id,
+    }
+    if sonuc_sayisi is not None:
+        kart["sonuc_sayisi"] = sonuc_sayisi
+    return kart
+
+
+async def _alan_urunlerinden_magaza_haritasi(
+    keyword: str,
+    max_magaza: int = 100,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[list[int], dict[int, int]]:
+    """
+    Keyword için Etsy'den en fazla 2 sayfa (200 ilan) çekip benzersiz shop_id haritası çıkarır.
+    """
+    sayfa1 = await _etsy_get(
+        "https://openapi.etsy.com/v3/application/listings/active",
+        params={"keywords": keyword, "limit": 100, "offset": 0, "sort_on": "score"},
+        client=client,
+    )
+    tum_sonuclar = list(sayfa1.get("results", []))
+
+    shop_map: dict[int, int] = {}
+    for item in tum_sonuclar:
+        sid = item.get("shop_id")
+        if sid:
+            shop_map[sid] = shop_map.get(sid, 0) + 1
+
+    # 100 mağazaya ulaşmak için gerekirse 2. sayfayı da (100..200) çek
+    if len(tum_sonuclar) == 100 and len(shop_map) < max_magaza:
+        await asyncio.sleep(0.25)
+        sayfa2 = await _etsy_get(
+            "https://openapi.etsy.com/v3/application/listings/active",
+            params={"keywords": keyword, "limit": 100, "offset": 100, "sort_on": "score"},
+            client=client,
+        )
+        for item in sayfa2.get("results", []):
+            sid = item.get("shop_id")
+            if sid:
+                shop_map[sid] = shop_map.get(sid, 0) + 1
+
+    top_shop_ids = sorted(shop_map, key=shop_map.__getitem__, reverse=True)[:max_magaza]
+    return top_shop_ids, shop_map
+
+
+async def _arka_plan_magaza_tara(
+    arama_id: str,
+    top_shop_ids: list[int],
+    shop_map: dict[int, int],
+    sb: Client,
+) -> None:
+    """100'e kadar mağazayı 4 istek/sn hızında tarayıp toplam satışa göre sıralar."""
+    oturum = _arama_oturumlari.get(arama_id)
+    if not oturum:
+        return
+
+    try:
+        shop_infos: list[tuple[int, dict]] = []
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for idx in range(0, len(top_shop_ids), 4):
+                grup = top_shop_ids[idx : idx + 4]
+                if idx > 0:
+                    await asyncio.sleep(1.0)
+                sonuclar = await asyncio.gather(
+                    *(_magaza_bilgi_cek(sid, client=client) for sid in grup)
+                )
+                for sid, bilgi in zip(grup, sonuclar):
+                    shop_infos.append((sid, bilgi))
+                oturum["taranan"] = len(shop_infos)
+
+        takip_map = _takip_haritasi_al(sb, top_shop_ids)
+        magazalar = [
+            _magaza_karti_olustur(sid, bilgi, shop_map.get(sid, 0), takip_map)
+            for sid, bilgi in shop_infos
+            if bilgi
+        ]
+        magazalar.sort(key=lambda x: x["toplam_satis"], reverse=True)
+        oturum["sonuclar"] = magazalar
+        oturum["durum"] = "tamamlandi"
+    except Exception as e:
+        logger.error(f"Arka plan mağaza tarama hatası ({arama_id}): {e}")
+        oturum["durum"] = "hata"
+        oturum["hata"] = str(e)
+
+
+@router.post("/ara/baslat")
+async def magaza_ara_baslat(
+    keyword: str,
+    hedef_magaza: int = Query(100, ge=1, le=100),
+    sb: Client = Depends(supabase_al),
+):
+    """
+    Alan aramasını arka planda başlatır (100 mağazaya kadar).
+    Frontend /ara-durum/{arama_id} ile ilerlemeyi ve 20'şerli sayfaları çeker.
+    """
+    temiz_kw = keyword.strip()
+    if not temiz_kw:
+        raise HTTPException(status_code=400, detail="Arama metni boş olamaz")
+
+    _etsy_headers()
+    _eski_oturumlari_temizle()
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            top_shop_ids, shop_map = await _alan_urunlerinden_magaza_haritasi(
+                temiz_kw, max_magaza=hedef_magaza, client=client
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Alan araması başlatma hatası '{temiz_kw}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+    arama_id = str(uuid.uuid4())
+    oturum = {
+        "arama_id": arama_id,
+        "keyword": temiz_kw,
+        "durum": "tamamlandi" if not top_shop_ids else "devam_ediyor",
+        "taranan": 0,
+        "toplam_hedef": len(top_shop_ids),
+        "sonuclar": [],
+        "hata": None,
+        "olusturuldu": time.monotonic(),
+    }
+    _arama_oturumlari[arama_id] = oturum
+
+    if top_shop_ids:
+        oturum["_task"] = asyncio.create_task(
+            _arka_plan_magaza_tara(arama_id, top_shop_ids, shop_map, sb)
+        )
+
+    return {
+        "arama_id": arama_id,
+        "durum": oturum["durum"],
+        "toplam_hedef": oturum["toplam_hedef"],
+    }
+
+
+@router.get("/ara-durum/{arama_id}")
+async def magaza_ara_durum(
+    arama_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    sb: Client = Depends(supabase_al),
+):
+    """Arka plan alan aramasının ilerlemesini ve tamamlandıysa satışa göre sıralı sayfasını döner."""
+    oturum = _arama_oturumlari.get(arama_id)
+    if not oturum:
+        raise HTTPException(status_code=404, detail="Arama oturumu bulunamadı veya süresi doldu")
+
+    tum = oturum["sonuclar"]
+    sayfa: list[dict] = []
+    if oturum["durum"] == "tamamlandi" and tum:
+        ham_sayfa = tum[offset : offset + limit]
+        if ham_sayfa:
+            takip_map = _takip_haritasi_al(sb, [m["shop_id"] for m in ham_sayfa])
+            sayfa = [
+                {
+                    **m,
+                    "takip_ediliyor": m["shop_id"] in takip_map,
+                    "magaza_id": takip_map.get(m["shop_id"]),
+                }
+                for m in ham_sayfa
+            ]
+
+    return {
+        "arama_id": arama_id,
+        "durum": oturum["durum"],
+        "taranan": oturum["taranan"],
+        "toplam_hedef": oturum["toplam_hedef"],
+        "toplam_sonuc": len(tum),
+        "offset": offset,
+        "limit": limit,
+        "sonuclar": sayfa,
+        "hata": oturum.get("hata"),
+    }
+
+
 async def _tek_magaza_ara(shop_name: str, sb: Client) -> list[dict]:
     """Mağaza adına göre Etsy'de mağaza arar."""
     try:
@@ -469,22 +683,7 @@ async def _tek_magaza_ara(shop_name: str, sb: Client) -> list[dict]:
         )
         results = data.get("results", [])
         takip_map = _takip_haritasi_al(sb, [s["shop_id"] for s in results if s.get("shop_id")])
-
-        magazalar = []
-        for s in results:
-            sid = s["shop_id"]
-            magaza_id = takip_map.get(sid)
-            magazalar.append({
-                "shop_id": sid,
-                "shop_name": s["shop_name"],
-                "toplam_satis": s.get("transaction_sold_count", 0),
-                "yorum_sayisi": s.get("review_count", 0),
-                "yorum_puani": _yorum_puani_al(s),
-                "url": s.get("url") or f"https://www.etsy.com/shop/{s['shop_name']}",
-                "takip_ediliyor": magaza_id is not None,
-                "magaza_id": magaza_id,
-            })
-        return magazalar
+        return [_magaza_karti_olustur(s["shop_id"], s, None, takip_map) for s in results]
     except HTTPException:
         raise
     except Exception as e:
@@ -495,28 +694,16 @@ async def _tek_magaza_ara(shop_name: str, sb: Client) -> list[dict]:
 async def _alan_magaza_ara(keyword: str, sb: Client) -> list[dict]:
     """
     Keyword alanındaki en iyi mağazaları bulur.
-    Etsy 5 req/sn limitine uyarak paralel shop bilgisi çeker.
+    Etsy 5 req/sn limitine uyarak mağaza bilgisi çeker.
     """
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            data = await _etsy_get(
-                "https://openapi.etsy.com/v3/application/listings/active",
-                params={"keywords": keyword, "limit": 100, "sort_on": "score"},
-                client=client,
+            top_shop_ids, shop_map = await _alan_urunlerinden_magaza_haritasi(
+                keyword, max_magaza=12, client=client
             )
-            results = data.get("results", [])
-
-            shop_map: dict[int, int] = {}
-            for item in results:
-                sid = item.get("shop_id")
-                if sid:
-                    shop_map[sid] = shop_map.get(sid, 0) + 1
-
-            top_shop_ids = sorted(shop_map, key=shop_map.__getitem__, reverse=True)[:12]
             if not top_shop_ids:
                 return []
 
-            # Etsy 5 req/sn limitine takılmamak için istekleri ~4 req/sn hızına yay
             async def fetch_one(idx: int, sid: int) -> tuple[int, dict]:
                 if idx > 0:
                     await asyncio.sleep(idx * 0.25)
@@ -527,25 +714,11 @@ async def _alan_magaza_ara(keyword: str, sb: Client) -> list[dict]:
             )
 
         takip_map = _takip_haritasi_al(sb, top_shop_ids)
-
-        magazalar = []
-        for shop_id, bilgi in shop_infos:
-            if not bilgi:
-                continue
-            magaza_id = takip_map.get(shop_id)
-            sname = bilgi.get("shop_name", f"Shop #{shop_id}")
-            magazalar.append({
-                "shop_id": shop_id,
-                "shop_name": sname,
-                "toplam_satis": bilgi.get("transaction_sold_count", 0),
-                "yorum_sayisi": bilgi.get("review_count", 0),
-                "yorum_puani": _yorum_puani_al(bilgi),
-                "url": bilgi.get("url") or f"https://www.etsy.com/shop/{sname}",
-                "sonuc_sayisi": shop_map[shop_id],
-                "takip_ediliyor": magaza_id is not None,
-                "magaza_id": magaza_id,
-            })
-
+        magazalar = [
+            _magaza_karti_olustur(shop_id, bilgi, shop_map[shop_id], takip_map)
+            for shop_id, bilgi in shop_infos
+            if bilgi
+        ]
         magazalar.sort(key=lambda x: x["toplam_satis"], reverse=True)
         return magazalar
 

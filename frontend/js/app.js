@@ -141,17 +141,67 @@ document.getElementById('sortSelect').addEventListener('change', (e) => {
 const magazaSearchBtn = document.getElementById('magazaSearchBtn');
 const magazaSearchInput = document.getElementById('magazaSearchInput');
 const aramaType = document.getElementById('aramaType');
+const magazaLoadMoreWrap = document.getElementById('magazaLoadMoreWrap');
+const magazaLoadMoreBtn = document.getElementById('magazaLoadMoreBtn');
+
+const ARAMA_SAYFA_BOYUTU = 20;
+let aramaToken = 0;
+let aktifAramaId = null;
+let aktifAramaAlani = null;
+let aramaOffset = 0;
+let aramaToplamSonuc = 0;
 
 magazaSearchBtn.addEventListener('click', magazaAra);
 magazaSearchInput.addEventListener('keypress', (e) => { if (e.key === 'Enter') magazaAra(); });
+
+magazaLoadMoreBtn.addEventListener('click', async () => {
+    if (!aktifAramaId) return;
+    const statusEl = document.getElementById('magazaSearchStatus');
+    magazaLoadMoreBtn.disabled = true;
+    magazaLoadMoreBtn.textContent = '⏳ Yükleniyor...';
+    try {
+        const d = await api.magazaAraDurum(aktifAramaId, aramaOffset, ARAMA_SAYFA_BOYUTU);
+        const gelen = d.sonuclar || [];
+        if (gelen.length) {
+            renderMagazaSonuclar(gelen, aktifAramaAlani, true, aramaOffset);
+            aramaOffset += gelen.length;
+        }
+        statusEl.textContent = `${aramaToplamSonuc} mağaza satışa göre sıralandı (${aramaOffset} / ${aramaToplamSonuc} gösteriliyor).`;
+        guncelleDevamButonu();
+    } catch (e) {
+        statusEl.textContent = 'Devamı yüklenirken hata: ' + e.message;
+        statusEl.className = 'search-status error';
+    } finally {
+        magazaLoadMoreBtn.disabled = false;
+    }
+});
+
+function guncelleDevamButonu() {
+    if (aramaOffset < aramaToplamSonuc) {
+        const sonrakiBas = aramaOffset + 1;
+        const sonrakiBit = Math.min(aramaOffset + ARAMA_SAYFA_BOYUTU, aramaToplamSonuc);
+        magazaLoadMoreBtn.textContent = `Devamını Göster (${sonrakiBas}–${sonrakiBit} / ${aramaToplamSonuc})`;
+        magazaLoadMoreWrap.classList.remove('hidden');
+    } else {
+        magazaLoadMoreWrap.classList.add('hidden');
+    }
+}
 
 async function magazaAra() {
     const text = magazaSearchInput.value.trim();
     if (!text) return;
 
+    const myToken = ++aramaToken;
     const tur = aramaType.value;
     const statusEl = document.getElementById('magazaSearchStatus');
     const resultsEl = document.getElementById('magazaSearchResults');
+
+    aktifAramaId = null;
+    aktifAramaAlani = tur === 'alan' ? text : null;
+    aramaOffset = 0;
+    aramaToplamSonuc = 0;
+    magazaLoadMoreWrap.classList.add('hidden');
+    document.getElementById('magazaResultsContainer').innerHTML = '';
 
     statusEl.textContent = `${tur === 'alan' ? 'Alan' : 'Mağaza'} aranıyor: "${text}"...`;
     statusEl.className = 'search-status loading';
@@ -161,33 +211,93 @@ async function magazaAra() {
     magazaSearchBtn.textContent = '⏳ Aranıyor...';
 
     try {
-        const sonuclar = await api.magazaAra(text, tur);
+        if (tur === 'magaza') {
+            const sonuclar = await api.magazaAra(text, 'magaza');
+            if (myToken !== aramaToken) return;
+            if (!sonuclar.length) {
+                statusEl.textContent = 'Sonuç bulunamadı.';
+                statusEl.className = 'search-status';
+                return;
+            }
+            statusEl.textContent = `${sonuclar.length} mağaza bulundu.`;
+            statusEl.className = 'search-status';
+            renderMagazaSonuclar(sonuclar, null, false, 0);
+            resultsEl.classList.remove('hidden');
+            return;
+        }
 
+        // Alan araması: arka planda 100'e kadar mağaza tara, en çok satan ilk 20'yi getir
+        const baslat = await api.magazaAraBaslat(text, 100);
+        if (myToken !== aramaToken) return;
+
+        if (!baslat.toplam_hedef) {
+            statusEl.textContent = 'Bu alanda mağaza bulunamadı.';
+            statusEl.className = 'search-status';
+            return;
+        }
+
+        aktifAramaId = baslat.arama_id;
+        statusEl.textContent = `⏳ En çok satanlar taranıyor: 0 / ${baslat.toplam_hedef} mağaza...`;
+
+        let sonDurum = null;
+        for (let i = 0; i < 45; i++) {
+            await bekle(1500);
+            if (myToken !== aramaToken) return;
+            sonDurum = await api.magazaAraDurum(aktifAramaId, 0, ARAMA_SAYFA_BOYUTU);
+            if (sonDurum.durum === 'devam_ediyor') {
+                statusEl.textContent = `⏳ En çok satanlar taranıyor: ${sonDurum.taranan} / ${sonDurum.toplam_hedef} mağaza...`;
+            } else {
+                break;
+            }
+        }
+
+        if (myToken !== aramaToken) return;
+
+        if (!sonDurum || sonDurum.durum === 'hata') {
+            statusEl.textContent = 'Arama hatası: ' + (sonDurum?.hata || 'Zaman aşımı');
+            statusEl.className = 'search-status error';
+            return;
+        }
+
+        if (sonDurum.durum !== 'tamamlandi') {
+            statusEl.textContent = 'Tarama beklenenden uzun sürdü, lütfen tekrar deneyin.';
+            statusEl.className = 'search-status error';
+            return;
+        }
+
+        const sonuclar = sonDurum.sonuclar || [];
         if (!sonuclar.length) {
             statusEl.textContent = 'Sonuç bulunamadı.';
             statusEl.className = 'search-status';
             return;
         }
 
-        statusEl.textContent = `${sonuclar.length} mağaza bulundu.`;
+        aramaToplamSonuc = sonDurum.toplam_sonuc || sonuclar.length;
+        aramaOffset = sonuclar.length;
+        statusEl.textContent = `${aramaToplamSonuc} mağaza satışa göre sıralandı (${aramaOffset} / ${aramaToplamSonuc} gösteriliyor).`;
         statusEl.className = 'search-status';
-        renderMagazaSonuclar(sonuclar, tur === 'alan' ? text : null);
+        renderMagazaSonuclar(sonuclar, text, false, 0);
+        guncelleDevamButonu();
         resultsEl.classList.remove('hidden');
 
     } catch (e) {
+        if (myToken !== aramaToken) return;
         statusEl.textContent = 'Arama sırasında hata: ' + e.message;
         statusEl.className = 'search-status error';
     } finally {
-        magazaSearchBtn.disabled = false;
-        magazaSearchBtn.textContent = 'Ara';
+        if (myToken === aramaToken) {
+            magazaSearchBtn.disabled = false;
+            magazaSearchBtn.textContent = 'Ara';
+        }
     }
 }
 
-function renderMagazaSonuclar(sonuclar, aramaAlani) {
+function renderMagazaSonuclar(sonuclar, aramaAlani, ekleModu = false, baslangicSira = 0) {
     const inner = document.getElementById('magazaResultsContainer');
-    inner.innerHTML = '';
+    if (!ekleModu) inner.innerHTML = '';
 
-    sonuclar.forEach(magaza => {
+    sonuclar.forEach((magaza, idx) => {
+        const siraNo = baslangicSira + idx + 1;
         const card = document.createElement('div');
         card.className = 'magaza-card';
         card.dataset.shopId = magaza.shop_id;
@@ -198,6 +308,7 @@ function renderMagazaSonuclar(sonuclar, aramaAlani) {
         card.innerHTML = `
             <div class="magaza-card-header">
                 <div class="checkbox-label">
+                    <span class="rank-badge">#${siraNo}</span>
                     <input type="checkbox" class="magaza-checkbox" ${magaza.takip_ediliyor ? 'checked' : ''}>
                     <button type="button" class="magaza-name-btn">${escapeHtml(magaza.shop_name)}</button>
                 </div>

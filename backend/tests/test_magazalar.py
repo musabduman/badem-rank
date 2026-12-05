@@ -406,3 +406,79 @@ def test_donusum_orani_ve_goruntuleme_hesabi():
         assert data[1]["donusum_orani"] is None
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_alan_magaza_asenkron_tarama_ve_sayfalama():
+    """
+    /api/magazalar/ara/baslat tüm hedef mağazaları (100'e kadar) arka planda taramalı,
+    en yüksek satışa göre sıralayıp ilk 20'yi ve sonraki sayfaları (offset/limit) dönmeli.
+    """
+    import asyncio
+    import httpx
+    from routers.magazalar import _arama_oturumlari
+
+    sb = _mock_sb()
+    sb.table.return_value.select.return_value.in_.return_value.eq.return_value.execute.return_value.data = []
+    app.dependency_overrides[supabase_al] = lambda: sb
+
+    # 25 farklı mağaza üret; mağaza #25 en yüksek satışa (99999) sahip olsun!
+    listings_p1 = [{"shop_id": i, "listing_id": 1000 + i} for i in range(1, 26)]
+
+    async def fake_etsy_get(url, params=None, **kwargs):
+        if "listings/active" in url:
+            return {"results": listings_p1}
+        sid = int(url.rsplit("/", 1)[-1])
+        satis = 99999 if sid == 25 else sid * 10
+        return {
+            "shop_id": sid,
+            "shop_name": f"Shop{sid}",
+            "transaction_sold_count": satis,
+            "review_count": 5,
+            "review_average": 4.8,
+        }
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_sec):
+        await orig_sleep(0)
+
+    try:
+        with patch("routers.magazalar._etsy_get", side_effect=fake_etsy_get), \
+             patch("routers.magazalar.ayarlar") as mock_ayar, \
+             patch("routers.magazalar.asyncio.sleep", side_effect=fast_sleep):
+            mock_ayar.etsy_api_key = "test:secret"
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                res = await ac.post("/api/magazalar/ara/baslat?keyword=quilt&hedef_magaza=100")
+                assert res.status_code == 200
+                start_data = res.json()
+                arama_id = start_data["arama_id"]
+                assert start_data["toplam_hedef"] == 25
+
+                body = {}
+                for _ in range(30):
+                    st = await ac.get(f"/api/magazalar/ara-durum/{arama_id}?offset=0&limit=20")
+                    assert st.status_code == 200
+                    body = st.json()
+                    if body["durum"] in ("tamamlandi", "hata"):
+                        break
+                    await orig_sleep(0.01)
+
+                assert body["durum"] == "tamamlandi", body.get("hata")
+                assert body["toplam_sonuc"] == 25
+                assert len(body["sonuclar"]) == 20
+                # En yüksek satışlı Shop25 (99999) 1. sırada olmalı!
+                assert body["sonuclar"][0]["shop_name"] == "Shop25"
+                assert body["sonuclar"][0]["toplam_satis"] == 99999
+
+                # 2. sayfa (kalan 5 mağaza: offset=20, limit=20)
+                p2 = (await ac.get(f"/api/magazalar/ara-durum/{arama_id}?offset=20&limit=20")).json()
+                assert len(p2["sonuclar"]) == 5
+                ids_p1 = {m["shop_id"] for m in body["sonuclar"]}
+                ids_p2 = {m["shop_id"] for m in p2["sonuclar"]}
+                assert ids_p1.isdisjoint(ids_p2)
+    finally:
+        _arama_oturumlari.clear()
+        app.dependency_overrides.clear()

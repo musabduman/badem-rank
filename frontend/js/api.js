@@ -64,6 +64,20 @@ const api = {
         return await res.json();
     },
 
+    async magazaAraBaslat(keyword, hedefMagaza = 100) {
+        const res = await fetch(`${API_BASE}/magazalar/ara/baslat?keyword=${encodeURIComponent(keyword)}&hedef_magaza=${hedefMagaza}`, {
+            method: "POST"
+        });
+        if (!res.ok) throw new Error(await parseError(res, "Arama başlatma hatası: " + res.status));
+        return await res.json();
+    },
+
+    async magazaAraDurum(aramaId, offset = 0, limit = 20) {
+        const res = await fetch(`${API_BASE}/magazalar/ara-durum/${encodeURIComponent(aramaId)}?offset=${offset}&limit=${limit}`);
+        if (!res.ok) throw new Error(await parseError(res, "Arama durumu hatası: " + res.status));
+        return await res.json();
+    },
+
     async etsyMagazaListingleri(shopId) {
         const res = await fetch(`${API_BASE}/magazalar/etsy/${shopId}/listinglar`);
         if (!res.ok) throw new Error(await parseError(res, "Ürün önizleme hatası: " + res.status));
